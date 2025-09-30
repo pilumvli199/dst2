@@ -1,0 +1,157 @@
+def try_start_feed_instance(feed, instruments):
+    """
+    Safe start: authorize -> register callbacks -> subscribe -> debug headers -> run_forever()
+    Returns (started_bool, error_if_any).
+    """
+    try:
+        feed_dir = dir(feed)
+        logger.info("feed dir: %s", ", ".join(feed_dir))
+    except Exception:
+        logger.exception("Unable to list feed dir")
+        feed_dir = []
+
+    # 0) Ensure access token set if attribute exists
+    try:
+        if hasattr(feed, "access_token"):
+            try:
+                cur = getattr(feed, "access_token", None)
+                if not cur:
+                    setattr(feed, "access_token", ACCESS_TOKEN)
+                    logger.info("Set feed.access_token = ACCESS_TOKEN")
+            except Exception:
+                logger.debug("Could not set feed.access_token")
+    except Exception:
+        pass
+
+    # 1) Try to authorize if method exists
+    try:
+        if hasattr(feed, "authorize") and callable(getattr(feed, "authorize")):
+            try:
+                # prefer no-arg authorize()
+                feed.authorize()
+                logger.info("Called feed.authorize()")
+            except TypeError:
+                # fallback: try passing access token
+                try:
+                    feed.authorize(ACCESS_TOKEN)
+                    logger.info("Called feed.authorize(ACCESS_TOKEN)")
+                except Exception as e:
+                    logger.debug("feed.authorize(...) failed: %s", e)
+    except Exception:
+        logger.exception("Authorize attempt raised exception")
+
+    # 2) Register our market_feed_handler as callback on common hook names (do NOT pass handler to run_forever)
+    callback_names = ["on_ticks", "on_tick", "on_message", "on_data", "on_update", "on_connection_opened", "on_open", "on_connect"]
+    registered = False
+    for name in callback_names:
+        try:
+            if hasattr(feed, name):
+                attr = getattr(feed, name)
+                if callable(attr):
+                    # Many dhanhq libs expose on_ticks as a method that accepts a function
+                    try:
+                        attr(market_feed_handler)
+                        logger.info("Registered handler by calling feed.%s(handler)", name)
+                        registered = True
+                    except TypeError:
+                        # if calling fails, maybe they expect assignment
+                        try:
+                            setattr(feed, name, market_feed_handler)
+                            logger.info("Registered handler by setting feed.%s = handler", name)
+                            registered = True
+                        except Exception as e:
+                            logger.debug("Could not set attribute %s: %s", name, e)
+                    except Exception as e:
+                        logger.debug("Calling feed.%s raised: %s", name, e)
+                else:
+                    try:
+                        setattr(feed, name, market_feed_handler)
+                        logger.info("Registered handler by setting feed.%s = handler (non-callable)", name)
+                        registered = True
+                    except Exception as e:
+                        logger.debug("Could not set non-callable attr %s: %s", name, e)
+        except Exception:
+            logger.exception("Error registering callback on %s", name)
+
+    if not registered:
+        logger.warning("No common callback hook found (on_ticks/on_message). feed may still push via internal handlers.")
+
+    # 3) Subscribe instruments if available (do this before run_forever)
+    try:
+        if hasattr(feed, "subscribe_instruments") and callable(getattr(feed, "subscribe_instruments")):
+            try:
+                feed.subscribe_instruments(instruments)
+                logger.info("Called feed.subscribe_instruments(instruments)")
+            except TypeError:
+                try:
+                    ids = [t[1] for t in instruments]
+                    feed.subscribe_instruments(ids)
+                    logger.info("Called feed.subscribe_instruments(ids)")
+                except Exception as e:
+                    logger.debug("subscribe_instruments variations failed: %s", e)
+        elif hasattr(feed, "subscribe_symbols") and callable(getattr(feed, "subscribe_symbols")):
+            try:
+                feed.subscribe_symbols(instruments)
+                logger.info("Called feed.subscribe_symbols(instruments)")
+            except TypeError:
+                try:
+                    ids = [t[1] for t in instruments]
+                    feed.subscribe_symbols(ids)
+                    logger.info("Called feed.subscribe_symbols(ids)")
+                except Exception as e:
+                    logger.debug("subscribe_symbols variations failed: %s", e)
+        else:
+            logger.info("No subscribe_instruments/subscribe_symbols method found.")
+    except Exception:
+        logger.exception("Subscription attempt raised exception")
+
+    # 4) Debug: log ws url & header/sub packet if available — essential to debug HTTP 400
+    try:
+        if hasattr(feed, "ws"):
+            try:
+                logger.info("feed.ws (websocket url or attr) -> %s", getattr(feed, "ws"))
+            except Exception:
+                pass
+        if hasattr(feed, "create_header") and callable(getattr(feed, "create_header")):
+            try:
+                hdr = feed.create_header()
+                logger.info("feed.create_header() -> %s", hdr)
+            except Exception as e:
+                logger.debug("feed.create_header() raised: %s", e)
+        if hasattr(feed, "create_subscription_packet") and callable(getattr(feed, "create_subscription_packet")):
+            try:
+                pkt = feed.create_subscription_packet(instruments)
+                logger.info("feed.create_subscription_packet(...) -> %s", pkt)
+            except Exception as e:
+                logger.debug("create_subscription_packet raised: %s", e)
+    except Exception:
+        logger.exception("Debug header/sub packet generation failed")
+
+    # 5) Finally call run_forever (no args). Most dhanhq run_forever takes no parameters.
+    if hasattr(feed, "run_forever") and callable(getattr(feed, "run_forever")):
+        try:
+            logger.info("Calling feed.run_forever() — no handler passed.")
+            feed.run_forever()
+            # when it returns, it's considered invoked
+            return True, None
+        except ValueError as ve:
+            logger.exception("ValueError invoking run_forever: %s", ve)
+            return False, ve
+        except Exception as e:
+            # Example: websockets.InvalidStatus -> HTTP 400
+            logger.exception("Exception invoking run_forever (this may be the ws handshake error): %s", e)
+            return True, e
+
+    # 6) fallback tries
+    for alt in ("run", "start", "listen"):
+        if hasattr(feed, alt) and callable(getattr(feed, alt)):
+            try:
+                logger.info("Attempting feed.%s() (no args) as fallback", alt)
+                getattr(feed, alt)()
+                return True, None
+            except Exception as e:
+                logger.exception("Exception invoking %s: %s", alt, e)
+                return True, e
+
+    logger.error("No runnable entrypoint found on feed instance.")
+    return False, None
